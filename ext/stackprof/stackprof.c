@@ -17,6 +17,9 @@
 #include <sys/time.h>
 #include <time.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include "wall_timer_macos.h"
+#endif
 
 #define BUF_SIZE 2048
 #define MICROSECONDS_IN_SECOND 1000000
@@ -226,6 +229,12 @@ stackprof_start(int argc, VALUE *argv, VALUE self)
 
 	objtracer = rb_tracepoint_new(Qnil, RUBY_INTERNAL_EVENT_NEWOBJ, stackprof_newobj_handler, 0);
 	rb_tracepoint_enable(objtracer);
+#ifdef __APPLE__
+    } else if (mode == sym_wall) {
+	if (!RTEST(interval)) interval = INT2FIX(1000);
+	int err = wall_timer_start(NUM2UINT(interval), stackprof_signal_handler);
+	if (err) rb_syserr_fail(err, "failed to start wall timer");
+#endif
     } else if (mode == sym_wall || mode == sym_cpu) {
 	if (!RTEST(interval)) interval = INT2FIX(1000);
 
@@ -286,6 +295,11 @@ stackprof_stop(VALUE self)
 
     if (_stackprof.mode == sym_object) {
 	rb_tracepoint_disable(objtracer);
+#ifdef __APPLE__
+    } else if (_stackprof.mode == sym_wall) {
+	int err = wall_timer_stop();
+	if (err) rb_syserr_fail(err, "failed to stop wall timer");
+#endif
     } else if (_stackprof.mode == sym_wall || _stackprof.mode == sym_cpu) {
 	memset(&timer, 0, sizeof(timer));
 	setitimer(_stackprof.mode == sym_wall ? ITIMER_REAL : ITIMER_PROF, &timer, 0);
@@ -796,6 +810,9 @@ stackprof_signal_handler(int sig, siginfo_t *sinfo, void *ucontext)
     if (!ruby_vm_running) return;
 
     if (_stackprof.mode == sym_wall) {
+#ifdef __APPLE__
+        if (__atomic_load_n(&wall_forks, __ATOMIC_ACQUIRE) || pthread_self() != _stackprof.target_thread) return;
+#else
         // In "wall" mode, the SIGALRM signal will arrive at an arbitrary thread.
         // In order to provide more useful results, especially under threaded web
         // servers, we want to forward this signal to the original thread
@@ -806,6 +823,7 @@ stackprof_signal_handler(int sig, siginfo_t *sinfo, void *ucontext)
             pthread_kill(_stackprof.target_thread, sig);
             return;
         }
+#endif
     } else {
         if (!ruby_native_thread_p()) return;
     }
@@ -894,6 +912,11 @@ stackprof_memsize(const void *data)
 static void
 stackprof_atfork_prepare(void)
 {
+#ifdef __APPLE__
+    /* Keep the parent's worker; suppress wall samples until fork returns. */
+    __atomic_fetch_add(&wall_forks, 1, __ATOMIC_ACQ_REL);
+    if (!STACKPROF_RUNNING() || _stackprof.mode == sym_wall) return;
+#endif
     struct itimerval timer;
     if (STACKPROF_RUNNING()) {
 	if (_stackprof.mode == sym_wall || _stackprof.mode == sym_cpu) {
@@ -906,6 +929,10 @@ stackprof_atfork_prepare(void)
 static void
 stackprof_atfork_parent(void)
 {
+#ifdef __APPLE__
+    __atomic_fetch_sub(&wall_forks, 1, __ATOMIC_ACQ_REL);
+    if (!STACKPROF_RUNNING() || _stackprof.mode == sym_wall) return;
+#endif
     struct itimerval timer;
     if (STACKPROF_RUNNING()) {
 	if (_stackprof.mode == sym_wall || _stackprof.mode == sym_cpu) {
@@ -920,6 +947,11 @@ stackprof_atfork_parent(void)
 static void
 stackprof_atfork_child(void)
 {
+#ifdef __APPLE__
+    /* The worker and kqueue are not inherited; the fd number may be reused. */
+    wall_kq = -1;
+    __atomic_store_n(&wall_forks, 0, __ATOMIC_RELEASE);
+#endif
     stackprof_stop(rb_mStackProf);
 }
 
@@ -1025,5 +1057,6 @@ Init_stackprof(void)
     preregister_job(job_sample_and_record);
     preregister_job(job_record_buffer);
 
-    pthread_atfork(stackprof_atfork_prepare, stackprof_atfork_parent, stackprof_atfork_child);
+    int err = pthread_atfork(stackprof_atfork_prepare, stackprof_atfork_parent, stackprof_atfork_child);
+    if (err) rb_syserr_fail(err, "failed to register sampling timer fork hooks");
 }
