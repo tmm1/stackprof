@@ -109,7 +109,7 @@ And just open the result by your browser.
 
 Four sampling modes are supported:
 
-  - `:wall` (using `ITIMER_REAL` and `SIGALRM`) [default mode]
+  - `:wall` (using `SIGALRM`, driven by a kqueue timer on macOS and `ITIMER_REAL` elsewhere) [default mode]
   - `:cpu` (using `ITIMER_PROF` and `SIGPROF`)
   - `:object` (using `RUBY_INTERNAL_EVENT_NEWOBJ`)
   - `:custom` (user-defined via `StackProf.sample`)
