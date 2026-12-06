@@ -13,7 +13,7 @@ Gem::Specification.new do |s|
     'source_code_uri'   => "https://github.com/tmm1/stackprof/tree/v#{s.version}"
   }
 
-  s.files = `git ls-files`.split("\n")
+  s.files = `git ls-files -- bin ext lib vendor CHANGELOG.md LICENSE README.md`.split("\n")
   s.extensions = 'ext/stackprof/extconf.rb'
 
   s.bindir = 'bin'
