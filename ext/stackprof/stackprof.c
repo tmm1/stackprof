@@ -17,6 +17,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <pthread.h>
+#include "wall_timer.h"
 
 #define BUF_SIZE 2048
 #define MICROSECONDS_IN_SECOND 1000000
@@ -226,18 +227,22 @@ stackprof_start(int argc, VALUE *argv, VALUE self)
 
 	objtracer = rb_tracepoint_new(Qnil, RUBY_INTERNAL_EVENT_NEWOBJ, stackprof_newobj_handler, 0);
 	rb_tracepoint_enable(objtracer);
-    } else if (mode == sym_wall || mode == sym_cpu) {
+    } else if (mode == sym_wall) {
+	if (!RTEST(interval)) interval = INT2FIX(1000);
+	int err = stackprof_wall_timer_start(NUM2UINT(interval), stackprof_signal_handler);
+	if (err) rb_syserr_fail(err, "failed to start wall timer");
+    } else if (mode == sym_cpu) {
 	if (!RTEST(interval)) interval = INT2FIX(1000);
 
 	sa.sa_sigaction = stackprof_signal_handler;
 	sa.sa_flags = SA_RESTART | SA_SIGINFO;
 	sigemptyset(&sa.sa_mask);
-	sigaction(mode == sym_wall ? SIGALRM : SIGPROF, &sa, NULL);
+	sigaction(SIGPROF, &sa, NULL);
 
 	timer.it_interval.tv_sec = 0;
 	timer.it_interval.tv_usec = NUM2UINT(interval);
 	timer.it_value = timer.it_interval;
-	setitimer(mode == sym_wall ? ITIMER_REAL : ITIMER_PROF, &timer, 0);
+	setitimer(ITIMER_PROF, &timer, 0);
     } else if (mode == sym_custom) {
 	/* sampled manually */
 	interval = Qnil;
@@ -286,14 +291,17 @@ stackprof_stop(VALUE self)
 
     if (_stackprof.mode == sym_object) {
 	rb_tracepoint_disable(objtracer);
-    } else if (_stackprof.mode == sym_wall || _stackprof.mode == sym_cpu) {
+    } else if (_stackprof.mode == sym_wall) {
+	int err = stackprof_wall_timer_stop();
+	if (err) rb_syserr_fail(err, "failed to stop wall timer");
+    } else if (_stackprof.mode == sym_cpu) {
 	memset(&timer, 0, sizeof(timer));
-	setitimer(_stackprof.mode == sym_wall ? ITIMER_REAL : ITIMER_PROF, &timer, 0);
+	setitimer(ITIMER_PROF, &timer, 0);
 
 	sa.sa_handler = SIG_IGN;
 	sa.sa_flags = SA_RESTART;
 	sigemptyset(&sa.sa_mask);
-	sigaction(_stackprof.mode == sym_wall ? SIGALRM : SIGPROF, &sa, NULL);
+	sigaction(SIGPROF, &sa, NULL);
     } else if (_stackprof.mode == sym_custom) {
 	/* sampled manually */
     } else {
@@ -796,18 +804,9 @@ stackprof_signal_handler(int sig, siginfo_t *sinfo, void *ucontext)
     if (!ruby_vm_running) return;
 
     if (_stackprof.mode == sym_wall) {
-        // In "wall" mode, the SIGALRM signal will arrive at an arbitrary thread.
-        // In order to provide more useful results, especially under threaded web
-        // servers, we want to forward this signal to the original thread
-        // StackProf was started from.
-        // According to POSIX.1-2008 TC1 pthread_kill and pthread_self should be
-        // async-signal-safe.
-        if (pthread_self() != _stackprof.target_thread) {
-            pthread_kill(_stackprof.target_thread, sig);
-            return;
-        }
+	if (!stackprof_wall_timer_should_sample(sig, _stackprof.target_thread)) return;
     } else {
-        if (!ruby_native_thread_p()) return;
+	if (!ruby_native_thread_p()) return;
     }
 
     if (pthread_mutex_trylock(&lock)) return;
@@ -894,32 +893,34 @@ stackprof_memsize(const void *data)
 static void
 stackprof_atfork_prepare(void)
 {
-    struct itimerval timer;
-    if (STACKPROF_RUNNING()) {
-	if (_stackprof.mode == sym_wall || _stackprof.mode == sym_cpu) {
-	    memset(&timer, 0, sizeof(timer));
-	    setitimer(_stackprof.mode == sym_wall ? ITIMER_REAL : ITIMER_PROF, &timer, 0);
-	}
+    int running = STACKPROF_RUNNING();
+    stackprof_wall_timer_atfork_prepare(running && _stackprof.mode == sym_wall);
+    if (running && _stackprof.mode == sym_cpu) {
+	struct itimerval timer;
+	memset(&timer, 0, sizeof(timer));
+	setitimer(ITIMER_PROF, &timer, 0);
     }
 }
 
 static void
 stackprof_atfork_parent(void)
 {
-    struct itimerval timer;
-    if (STACKPROF_RUNNING()) {
-	if (_stackprof.mode == sym_wall || _stackprof.mode == sym_cpu) {
-	    timer.it_interval.tv_sec = 0;
-	    timer.it_interval.tv_usec = NUM2UINT(_stackprof.interval);
-	    timer.it_value = timer.it_interval;
-	    setitimer(_stackprof.mode == sym_wall ? ITIMER_REAL : ITIMER_PROF, &timer, 0);
-	}
+    int running = STACKPROF_RUNNING();
+    int wall_running = running && _stackprof.mode == sym_wall;
+    stackprof_wall_timer_atfork_parent(wall_running, wall_running ? NUM2UINT(_stackprof.interval) : 0);
+    if (running && _stackprof.mode == sym_cpu) {
+	struct itimerval timer;
+	timer.it_interval.tv_sec = 0;
+	timer.it_interval.tv_usec = NUM2UINT(_stackprof.interval);
+	timer.it_value = timer.it_interval;
+	setitimer(ITIMER_PROF, &timer, 0);
     }
 }
 
 static void
 stackprof_atfork_child(void)
 {
+    stackprof_wall_timer_atfork_child();
     stackprof_stop(rb_mStackProf);
 }
 
@@ -1025,5 +1026,6 @@ Init_stackprof(void)
     preregister_job(job_sample_and_record);
     preregister_job(job_record_buffer);
 
-    pthread_atfork(stackprof_atfork_prepare, stackprof_atfork_parent, stackprof_atfork_child);
+    int err = pthread_atfork(stackprof_atfork_prepare, stackprof_atfork_parent, stackprof_atfork_child);
+    if (err) rb_syserr_fail(err, "failed to register sampling timer fork hooks");
 }
