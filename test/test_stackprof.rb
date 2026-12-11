@@ -208,14 +208,21 @@ class StackProfTest < Minitest::Test
   end
 
   def test_fork
-    StackProf.run do
+    profile = StackProf.run(mode: :wall) do
       pid = fork do
-        exit! StackProf.running?? 1 : 0
+        exit! 1 if StackProf.running?
+        StackProf.results # discard any pre-fork samples
+        child = StackProf.run(mode: :wall) { idle }
+        exit! child[:samples] > 0 ? 0 : 1
       end
       Process.wait(pid)
-      assert_equal 0, $?.exitstatus
-      assert_equal true, StackProf.running?
+      assert_predicate $?, :success?
+      assert StackProf.running?
+      idle
     end
+    assert profile[:frames].values.any? { |frame|
+      frame[:name].include?("StackProfTest#idle") && frame[:total_samples] > 0
+    }, "no new parent samples after fork"
   end
 
   def foo(n = 10)
@@ -309,6 +316,61 @@ class StackProfTest < Minitest::Test
         StackProf.run(interval: invalid_interval, debug: true) {}
       end
       assert_match(/microseconds/, err.message)
+    end
+  end
+
+  def test_walltime_during_thread_create_and_join
+    # A SIGALRM that lands on a non-target thread inside pthread_create or
+    # pthread_join used to abort the process on macOS, so run it in a child.
+    script = <<-RUBY
+      require "stackprof"
+      Thread.abort_on_exception = true
+      started, finished = Queue.new, Queue.new
+      target = Thread.new do
+        StackProf.run(mode: :wall, interval: 100) do
+          started << true
+          finished.pop
+        end
+      end
+      started.pop
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+      while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        Array.new(8) { Thread.new { } }.each(&:join)
+      end
+      finished << true
+      abort "no wall samples during thread churn" unless target.value[:samples] > 0
+    RUBY
+    lib = File.expand_path("../lib", __dir__)
+    assert system(RbConfig.ruby, "-I", lib, "-e", script), "profiled process died: #{$?.inspect}"
+  end
+
+  def test_walltime_on_starting_thread_after_restart
+    2.times do
+      profile = Thread.new { StackProf.run(mode: :wall) { idle } }.value
+      assert_operator profile[:samples], :>, 0
+      # Older Rubies can defer frame capture to a VM job on another thread.
+      next if RUBY_VERSION < '3.3'
+      assert profile[:frames].values.any? { |frame|
+        frame[:name].include?("StackProfTest#idle") && frame[:total_samples] > 0
+      }, "no wall samples attributed to the starting thread"
+    end
+  end
+
+  if RUBY_PLATFORM.include?("darwin")
+    def test_walltime_stop_after_starting_thread_exits
+      Thread.new { StackProf.start(mode: :wall, interval: 100) }.join
+      # Let the kqueue worker observe ESRCH for the exited thread before stop.
+      r, w = IO.pipe
+      IO.select([r], nil, nil, 0.05)
+      assert_equal true, StackProf.stop
+      assert_equal false, StackProf.running?
+      assert_kind_of Hash, StackProf.results
+      profile = StackProf.run(mode: :wall) { idle }
+      assert_operator profile[:samples], :>, 0
+    ensure
+      r.close if r
+      w.close if w
+      StackProf.stop if StackProf.running?
     end
   end
 
